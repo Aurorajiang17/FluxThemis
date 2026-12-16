@@ -26,6 +26,165 @@ from fluxthemis.structures import TaskSpec
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _load_robolab_entrypoint(path, loader, monkeypatch, overrides=None):
+    if loader == 'runner':
+        from fluxthemis.engines.runners.config import \
+            load_distributed_evaluation_config
+        return load_distributed_evaluation_config(str(path), overrides)
+    monkeypatch.syspath_prepend(str(ROOT / 'scripts'))
+    monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
+    launcher = importlib.import_module('evaluation.config')
+    plan = launcher.load_config(
+        path,
+        mode='smoke',
+        overrides=dict(cfg_options=overrides or {}, gpu_ids='0'))
+    return plan['config'].themis.evaluation
+
+
+@pytest.mark.parametrize('loader', ['runner', 'launcher'])
+@pytest.mark.parametrize('missing', ['extraction', 'transport'])
+def test_robolab_state_transport_mismatch_fails_before_runtime(
+        tmp_path, monkeypatch, loader, missing):
+    cfg = Config.fromfile(str(ROOT / 'configs/robolab/droid.py'))
+    cfg.themis.evaluation.environment.robolab_root = str(tmp_path)
+    if missing == 'extraction':
+        cfg.themis.transport.state_keys = ['states', 'ee_pos']
+        message = 'extra_state_fields'
+    else:
+        cfg.themis.evaluation.environment.extra_state_fields = dict(ee_pos=3)
+        message = 'transport.state_keys'
+    path = tmp_path / 'evaluation.py'
+    cfg.dump(str(path))
+    with pytest.raises(ValueError, match=message):
+        _load_robolab_entrypoint(path, loader, monkeypatch)
+
+
+@pytest.mark.parametrize('loader', ['runner', 'launcher'])
+def test_robolab_state_transport_accepts_effective_cli_overrides(
+        tmp_path, monkeypatch, loader):
+    cfg = Config.fromfile(str(ROOT / 'configs/robolab/droid.py'))
+    cfg.themis.evaluation.environment.robolab_root = str(tmp_path)
+    cfg.themis.transport.state_keys = ['states', 'ee_pos']
+    path = tmp_path / 'evaluation.py'
+    cfg.dump(str(path))
+    evaluation = _load_robolab_entrypoint(
+        path, loader, monkeypatch,
+        {'themis.evaluation.environment.extra_state_fields.ee_pos': 3})
+    assert evaluation['environment']['extra_state_fields'] == dict(ee_pos=3)
+
+
+def test_gr00t_preset_is_consumed_by_real_config_loaders(
+        tmp_path, monkeypatch):
+    path = ROOT / 'configs/robolab/gr00t_n17.py'
+    for loader in ('runner', 'launcher'):
+        evaluation = _load_robolab_entrypoint(
+            path, loader, monkeypatch,
+            {'themis.evaluation.environment.robolab_root': str(tmp_path)})
+        assert evaluation['environment']['extra_state_fields'] == dict(
+            ee_pos=3, ee_quat=4)
+        assert evaluation['execute_horizon'] == 8
+        if loader == 'runner':
+            assert evaluation['policy_client']['transport']['state_keys'] == [
+                'states', 'ee_pos', 'ee_quat'
+            ]
+            assert evaluation['episodes_per_task'] == 40
+        else:
+            assert evaluation['episodes_per_task'] == 1
+
+
+@pytest.mark.parametrize('missing', ['extraction', 'transport'])
+def test_robolab_state_transport_real_cli_dry_run_rejects_mismatch(
+        tmp_path, missing):
+    cfg = Config.fromfile(str(ROOT / 'configs/robolab/droid.py'))
+    cfg.themis.evaluation.environment.robolab_root = str(tmp_path)
+    if missing == 'extraction':
+        cfg.themis.transport.state_keys = ['states', 'ee_pos']
+        message = 'extra_state_fields'
+    else:
+        cfg.themis.evaluation.environment.extra_state_fields = dict(ee_pos=3)
+        message = 'transport.state_keys'
+    path = tmp_path / 'evaluation.py'
+    cfg.dump(str(path))
+    runtime_env = dict(os.environ, PYTHONPATH=str(ROOT))
+    runtime_env.pop('CUDA_VISIBLE_DEVICES', None)
+    result = subprocess.run([
+        sys.executable,
+        str(ROOT / 'scripts/run_evaluation.py'), '--config',
+        str(path), '--dry-run', '--smoke', '--gpu-ids', '0', '--output',
+        str(tmp_path / 'output')
+    ],
+                            env=runtime_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=15)
+    assert result.returncode != 0
+    assert message in result.stdout + result.stderr
+    assert not list(tmp_path.rglob('simulator.log'))
+
+
+def test_gr00t_preset_real_cli_dry_run_freezes_state_transport(tmp_path):
+    pointer = tmp_path / 'result-pointer.json'
+    runtime_env = dict(os.environ, PYTHONPATH=str(ROOT))
+    runtime_env.pop('CUDA_VISIBLE_DEVICES', None)
+    result = subprocess.run([
+        sys.executable,
+        str(ROOT / 'scripts/run_evaluation.py'), '--config',
+        str(ROOT / 'configs/robolab/gr00t_n17.py'), '--dry-run', '--smoke',
+        '--gpu-ids', '0', '--output',
+        str(tmp_path / 'output'), '--result-pointer',
+        str(pointer), '--cfg-options',
+        f'themis.evaluation.environment.robolab_root={tmp_path}'
+    ],
+                            env=runtime_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    output = Path(json.loads(pointer.read_text())['directory'])
+    frozen = Config.fromfile(str(output / 'config_snapshot.py'))
+    assert frozen.themis.evaluation.environment.extra_state_fields == dict(
+        ee_pos=3, ee_quat=4)
+    assert frozen.themis.evaluation.execute_horizon == 8
+    assert frozen.themis.transport.state_keys == [
+        'states', 'ee_pos', 'ee_quat'
+    ]
+    assert not (output / 'simulator.log').exists()
+
+
+@pytest.mark.parametrize('loader', ['runner', 'launcher'])
+@pytest.mark.parametrize(
+    'preset', ['configs/robolab/droid.py', 'configs/robodojo/vpp2.py'])
+def test_robolab_state_transport_preserves_other_presets(
+        preset, loader, tmp_path, monkeypatch):
+    import mmengine.config.config as config_module
+
+    builtin_module = config_module._is_builtin_module
+    # Python 3.12 reports os as frozen; MMEngine misclassifies that origin.
+    monkeypatch.setattr(
+        config_module, '_is_builtin_module', lambda name: False
+        if name == 'os' else builtin_module(name))
+    monkeypatch.setenv('ROBODOJO_EVAL_SEED', '17')
+    overrides = ({
+        'themis.evaluation.environment.robolab_root': str(tmp_path)
+    } if preset.startswith('configs/robolab') else None)
+    evaluation = _load_robolab_entrypoint(ROOT / preset, loader, monkeypatch,
+                                          overrides)
+    if preset.startswith('configs/robolab'):
+        if loader == 'runner':
+            assert evaluation['policy_client']['transport']['state_keys'] == [
+                'states'
+            ]
+        assert 'extra_state_fields' not in evaluation['environment']
+    else:
+        if loader == 'runner':
+            assert evaluation['policy_client']['transport']['state_keys'] == [
+                'left_ee_pose', 'left_gripper_qpos', 'right_ee_pose',
+                'right_gripper_qpos'
+            ]
+        assert evaluation['environment']['seed'] == 17
+        assert evaluation['execute_horizon'] == 24
+
+
 @pytest.fixture
 def resume(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / 'scripts'))
@@ -145,7 +304,7 @@ def test_smoke_episode_count_uses_environment_capacity(monkeypatch, capacity):
     assert plan['simulator_workers'] == 4
     assert plan['local']['episodes'] == 4 * (capacity or 1)
     evaluation = plan['config'].themis.evaluation
-    assert evaluation.episodes_per_task == plan['local']['episodes']
+    assert evaluation['episodes_per_task'] == plan['local']['episodes']
     assert evaluation.episodes_per_task_overrides[
         'put_bottles_into_dustbin'] == plan['local']['episodes']
 

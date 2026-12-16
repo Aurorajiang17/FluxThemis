@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 from mmengine import Config
 
+from fluxthemis.engines.runners.config import validate_robolab_state_transport
+
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = ROOT / 'configs/robodojo/remote.yaml'
 
@@ -137,7 +139,8 @@ def load_config(path, *, mode=None, overrides=None):
     if overrides.get('save_videos') is not None:
         sim['save_videos'] = overrides['save_videos']
     config_path = path_value(sim['config'], 'simulator.config', path.parent)
-    cfg = Config.fromfile(config_path, import_custom_modules=False)
+    cfg = Config.fromfile(
+        config_path, import_custom_modules=False, lazy_import=False)
     if overrides.get('cfg_options'):
         for key in overrides['cfg_options']:
             if not key.startswith(('themis.evaluation.', 'themis.transport.')):
@@ -156,6 +159,7 @@ def load_config(path, *, mode=None, overrides=None):
         }))
     evaluation = cfg.themis.evaluation
     environment = evaluation.environment
+    validate_robolab_state_transport(environment, cfg.themis.transport)
     kind = environment['type']
     is_robolab = kind == 'RoboLabEnvironment'
     restart_limit = sim['simulator_restart_limit']

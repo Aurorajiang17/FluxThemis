@@ -97,8 +97,18 @@ bash scripts/install_robotwin.sh
 See [RoboTwin evaluation](docs/robotwin.md) for model and simulator startup,
 task selection and compatibility notes.
 
-For RoboLab, see [RoboLab remote evaluation](docs/robolab.md) for the official
-simulator installer and single-environment remote configuration.
+For RoboLab:
+
+```bash
+cd /root/projects/FluxThemis
+export ROBOLAB_ROOT=/root/projects/RoboLab
+bash scripts/install_robolab.sh --robolab-root "$ROBOLAB_ROOT"
+```
+
+`install_robolab.sh` uses `uv` to create RoboLab's locked Python 3.11 /
+Isaac Sim 5.0 environment at `$ROBOLAB_ROOT/.venv` (no Conda environment
+needed). See [RoboLab remote evaluation](docs/robolab.md) for headless license
+setup, companion model service and multi-scene configuration.
 
 See [HandsOn evaluation](docs/handson.md) for Isaac Sim 5.1 setup and
 OpenWAM-E2 benchmark commands.
@@ -117,11 +127,13 @@ SSH tunnel established by your deployment tools.
 
 ## Configuration
 
-Model settings live in FluxVLA. Themis provides a simulator-only RoboDojo
-configuration in [configs/robodojo/arx_x5.py](configs/robodojo/arx_x5.py).
+Model settings live in FluxVLA. Themis provides simulator-only configurations
+such as [configs/robodojo/arx_x5.py](configs/robodojo/arx_x5.py) and
+[configs/robolab/droid.py](configs/robolab/droid.py).
 The evaluation launcher accepts either a Python evaluation config or a launch
-YAML such as [configs/robodojo/remote.yaml](configs/robodojo/remote.yaml) or
-[configs/robotwin/remote.yaml](configs/robotwin/remote.yaml).
+YAML such as [configs/robodojo/remote.yaml](configs/robodojo/remote.yaml),
+[configs/robotwin/remote.yaml](configs/robotwin/remote.yaml), or
+[configs/robolab/remote.yaml](configs/robolab/remote.yaml).
 YAML holds paths, GPU/worker counts, connection settings and output locations;
 `--smoke` and `--full` select the evaluation scope using the same config.
 
@@ -165,8 +177,10 @@ coordinator connection.
 Every episode job carries `episode_index`, `policy_seed`, `environment_seed`,
 and `environment_case_index` as separate values. Gymnasium and RoboCasa reset
 from `environment_seed`; LIBERO selects an initial state and RoboDojo selects a
-layout from `environment_case_index`. Rejected RoboDojo cases advance only the
-case index, leaving both seeds and the episode identity unchanged.
+layout from `environment_case_index`; RoboLab retains its creation
+`simulator_seed` across native resets rather than reseeding per episode.
+Rejected RoboDojo cases advance only the case index, leaving both seeds and the
+episode identity unchanged.
 
 The Python config defines transport fields and benchmark behavior, plus
 model-side settings when used by FluxVLA. Supply deployment addresses and
@@ -225,9 +239,10 @@ settings in `configs/robodojo/remote.yaml`, then run:
 bash scripts/run_evaluation.sh --config configs/robodojo/remote.yaml --smoke
 ```
 
-LIBERO uses the same entry point with its matching evaluation config; see
-[LIBERO evaluation](docs/libero.md). Other environments can use Python configs
-with explicitly selected tasks and episode quotas.
+LIBERO, RoboTwin and RoboLab use the same entry point with their matching
+evaluation configs; see [LIBERO](docs/libero.md), [RoboTwin](docs/robotwin.md),
+and [RoboLab](docs/robolab.md). Other environments can use Python configs with
+explicitly selected tasks and episode quotas.
 
 Model workers and simulator workers are independent. Dynamic scheduling allows
 four model workers to serve eight simulators; requests wait in the bounded
@@ -364,4 +379,5 @@ pre-commit run --all-files
 ```
 
 See [LIBERO](docs/libero.md), [RoboCasa](docs/robocasa.md),
-[RoboDojo](docs/robodojo.md), and [RoboTwin](docs/robotwin.md).
+[RoboDojo](docs/robodojo.md), [RoboTwin](docs/robotwin.md), and
+[RoboLab](docs/robolab.md).

@@ -24,12 +24,48 @@ _EVALUATION_SETTING_NAMES = {
 }
 
 
+def validate_robolab_state_transport(environment: Mapping[str, Any],
+                                     transport: Mapping[str, Any]) -> None:
+    """Reject unavailable or silently omitted RoboLab state vectors."""
+    if (not isinstance(environment, Mapping)
+            or environment.get('type') != 'RoboLabEnvironment'):
+        return
+    if not isinstance(transport, Mapping):
+        raise TypeError('themis.transport must be a mapping')
+    state_keys = transport.get('state_keys')
+    if (not isinstance(state_keys, (list, tuple)) or not state_keys
+            or any(not isinstance(key, str) or not key for key in state_keys)
+            or len(set(state_keys)) != len(state_keys)):
+        raise ValueError('themis.transport.state_keys must contain unique '
+                         'nonempty strings')
+    extra = environment.get('extra_state_fields')
+    extra = {} if extra is None else extra
+    if not isinstance(extra, Mapping):
+        raise TypeError('themis.evaluation.environment.extra_state_fields '
+                        'must map field names to widths')
+    for key, width in extra.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(
+                'extra_state_fields requires nonempty field names')
+        _positive_int(width, f'extra_state_fields.{key}')
+    missing = sorted(set(state_keys) - {'states'} - extra.keys())
+    if missing:
+        raise ValueError(
+            'RoboLab transport.state_keys are unavailable: '
+            f'{missing}; configure environment.extra_state_fields')
+    omitted = sorted(extra.keys() - set(state_keys))
+    if omitted:
+        raise ValueError('RoboLab extra_state_fields are missing from '
+                         f'themis.transport.state_keys: {omitted}')
+
+
 def load_distributed_evaluation_config(
         config_path: str,
         config_overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Load evaluation config and inject its canonical ZMQ settings."""
     path = Path(config_path).expanduser().resolve(strict=True)
-    cfg = Config.fromfile(str(path), import_custom_modules=False)
+    cfg = Config.fromfile(
+        str(path), import_custom_modules=False, lazy_import=False)
     if config_overrides:
         cfg.merge_from_dict(dict(config_overrides))
     if 'themis' not in cfg or not isinstance(cfg.themis, Mapping):
@@ -44,6 +80,8 @@ def load_distributed_evaluation_config(
     transport = cfg.themis.get('transport')
     if not isinstance(transport, Mapping):
         raise KeyError('FluxVLA config must define `themis.transport`')
+    validate_robolab_state_transport(
+        evaluation_cfg.get('environment'), transport)
     policy_client_cfg = evaluation_cfg.get('policy_client')
     if not isinstance(policy_client_cfg, Mapping):
         raise TypeError('themis.evaluation.policy_client must be a mapping')
@@ -110,4 +148,5 @@ __all__ = [
     'build_distributed_evaluation_run',
     'distributed_video_settings',
     'load_distributed_evaluation_config',
+    'validate_robolab_state_transport',
 ]

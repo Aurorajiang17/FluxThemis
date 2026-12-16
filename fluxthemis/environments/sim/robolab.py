@@ -160,7 +160,8 @@ class RoboLabEnvironment(BaseEnvironment):
                  render_device_map: Mapping[str, int] | None = None,
                  kit_cache_root: str | os.PathLike | None = None,
                  camera_preset: str | None = None,
-                 num_envs: int = 1) -> None:
+                 num_envs: int = 1,
+                 extra_state_fields: Mapping[str, int] | None = None) -> None:
         self._num_envs = positive_integer(num_envs, 'num_envs')
         names = [task_name] if isinstance(task_name, str) else list(task_name)
         if not names or any(not isinstance(n, str) or not n.strip()
@@ -242,6 +243,16 @@ class RoboLabEnvironment(BaseEnvironment):
                        for key in self.state_keys)
                 or self.state_keys[0] == self.state_keys[1]):
             raise ValueError('state_keys must name the arm and gripper fields')
+        if (extra_state_fields is not None
+                and not isinstance(extra_state_fields, Mapping)):
+            raise TypeError(
+                'extra_state_fields must map field names to widths')
+        self.extra_state_fields = dict(extra_state_fields or {})
+        reserved = {'states', 'task_description', *self.camera_keys}
+        for key, width in self.extra_state_fields.items():
+            if not isinstance(key, str) or not key or key in reserved:
+                raise ValueError(f'Invalid extra_state_fields name: {key!r}')
+            positive_integer(width, f'extra_state_fields.{key}')
         if renderer not in ('realtime', 'pathtracing'):
             raise ValueError('renderer must be realtime or pathtracing')
         if rendering_mode not in (None, 'performance', 'balanced', 'quality'):
@@ -545,8 +556,8 @@ class RoboLabEnvironment(BaseEnvironment):
             if image.dtype != np.uint8:
                 raise ValueError(f'{source} must be [N,H,W,3] RGB uint8')
             flat[output] = image.copy()
-        parts = []
-        for key, width in zip(self.state_keys, (7, 1)):
+
+        def state_vector(key, width):
             values = raw['proprio_obs'][key]
             if tuple(values.shape) != (self.num_envs, width):
                 raise ValueError(f'{key} must be finite numeric [N,{width}]')
@@ -557,8 +568,14 @@ class RoboLabEnvironment(BaseEnvironment):
                 raise NonFiniteObservationError(
                     key, slot, values.shape,
                     np.argwhere(~np.isfinite(part)).tolist())
-            parts.append(part)
-        flat['states'] = np.concatenate(parts).copy()
+            return part
+
+        flat['states'] = np.concatenate([
+            state_vector(key, width)
+            for key, width in zip(self.state_keys, (7, 1))
+        ])
+        for key, width in self.extra_state_fields.items():
+            flat[key] = state_vector(key, width).copy()
         flat['task_description'] = self._instruction
         return flat
 
