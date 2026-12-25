@@ -1252,3 +1252,126 @@ def test_invalid_action_in_any_slot_precedes_native_step(
         with pytest.raises((TypeError, ValueError)):
             env.step_batch(actions)
         assert native.actions == []
+
+
+def test_optional_proprio_fields_are_slot_local():
+    raw = dict(
+        image_obs={'cam': np.zeros((2, 2, 3, 3), dtype=np.uint8)},
+        proprio_obs={
+            'arm_joint_pos': np.zeros((2, 7)),
+            'gripper_pos': np.ones((2, 1)),
+            'ee_pos': np.arange(6.).reshape(2, 3),
+            'ee_quat': np.arange(8.).reshape(2, 4)
+        })
+    env = RoboLabEnvironment(
+        task_name='demo',
+        num_envs=2,
+        camera_keys={'cam': 'cam'},
+        extra_state_fields={
+            'ee_pos': 3,
+            'ee_quat': 4
+        })
+    env._instruction = 'pick up the cube'
+    for slot in (0, 1):
+        obs = env._observation(raw, slot)
+        assert obs['states'].shape == (8, )
+        for key in ('ee_pos', 'ee_quat'):
+            np.testing.assert_array_equal(obs[key],
+                                          raw['proprio_obs'][key][slot])
+            assert not np.shares_memory(obs[key], raw['proprio_obs'][key])
+    raw['proprio_obs']['ee_pos'][1, 0] = np.nan
+    env._observation(raw, 0)
+    with pytest.raises(module.NonFiniteObservationError):
+        env._observation(raw, 1)
+    raw['proprio_obs']['ee_quat'] = np.zeros((2, 3))
+    with pytest.raises(ValueError, match='ee_quat'):
+        env._observation(raw, 0)
+
+
+@pytest.mark.parametrize('field', ['states', 'output_cam'])
+def test_extra_state_fields_reject_reserved_observation_keys(field):
+    with pytest.raises(ValueError, match=f'extra_state_fields.*{field}'):
+        RoboLabEnvironment(
+            task_name='demo',
+            camera_keys={'output_cam': 'native_cam'},
+            extra_state_fields={field: 3})
+
+
+def test_renamed_native_camera_name_can_be_a_proprio_field():
+    env = RoboLabEnvironment(
+        task_name='demo',
+        camera_keys={'output_cam': 'native_cam'},
+        extra_state_fields={'native_cam': 3})
+    env._instruction = 'pick up the cube'
+    raw = dict(
+        image_obs={'native_cam': np.zeros((1, 2, 2, 3), dtype=np.uint8)},
+        proprio_obs=dict(
+            arm_joint_pos=np.zeros((1, 7)),
+            gripper_pos=np.ones((1, 1)),
+            native_cam=np.array([[1., 2., 3.]])))
+    observation = env._observation(raw, 0)
+    assert observation['output_cam'].shape == (2, 2, 3)
+    np.testing.assert_array_equal(observation['native_cam'], [1., 2., 3.])
+
+
+def test_robolab_observation_reaches_policy_request(monkeypatch):
+    from fluxthemis.model_clients.fluxvla_policy import FluxVLAPolicyClient
+    from fluxthemis.transports.zmq_protocol import (decode_frame,
+                                                    decode_header,
+                                                    encode_frame)
+
+    env = RoboLabEnvironment(
+        task_name='demo',
+        num_envs=2,
+        camera_keys={'view': 'native_cam'},
+        extra_state_fields=dict(ee_pos=3, ee_quat=4))
+    env._instruction = 'pick up the cube'
+    raw = dict(
+        image_obs={
+            'native_cam': np.arange(24, dtype=np.uint8).reshape(2, 2, 2, 3)
+        },
+        proprio_obs=dict(
+            arm_joint_pos=np.arange(14, dtype=np.float32).reshape(2, 7),
+            gripper_pos=np.array([[0.], [1.]], dtype=np.float32),
+            ee_pos=np.arange(6, dtype=np.float32).reshape(2, 3),
+            ee_quat=np.arange(8, dtype=np.float32).reshape(2, 4)))
+    client = FluxVLAPolicyClient(
+        transport=dict(
+            image_keys=['view'],
+            state_keys=['states', 'ee_pos', 'ee_quat'],
+            unnorm_key='robolab_droid'))
+    client.transport._server_deployment_id = 'test-deployment'
+    payloads = []
+
+    def request(header, payload):
+        payloads.append(decode_frame(payload))
+        return dict(
+            type='predict_response',
+            request_id=decode_header(header)['request_id'],
+            ok=True,
+            inference_time_s=0.), encode_frame(
+                dict(actions=np.zeros((1, 8), dtype=np.float32)))
+
+    monkeypatch.setattr(client.transport, 'request', request)
+    for slot in (0, 1):
+        observation = env._observation(raw, slot)
+        client.reset(TaskSpec('demo'), slot, 0)
+        client.predict_action(observation, observation)
+        payload = payloads[-1]
+        assert set(payload) == {
+            'view', 'states', 'ee_pos', 'ee_quat', 'task_description'
+        }
+        assert payload['task_description'] == env._instruction
+        np.testing.assert_array_equal(payload['view'],
+                                      raw['image_obs']['native_cam'][slot])
+        for key, width in [('states', 8), ('ee_pos', 3), ('ee_quat', 4)]:
+            assert payload[key].dtype == np.float64
+            assert payload[key].shape == (width, )
+            np.testing.assert_array_equal(payload[key], observation[key])
+
+
+@pytest.mark.parametrize('width', [True, -1, 0, 1.5, '3'])
+def test_extra_state_field_width_rejected_before_runtime(width):
+    with pytest.raises((TypeError, ValueError)):
+        RoboLabEnvironment(
+            task_name='demo', extra_state_fields={'ee_pos': width})

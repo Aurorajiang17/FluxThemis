@@ -69,16 +69,17 @@ bash scripts/run_evaluation.sh --config configs/robolab/remote.yaml --full
 Smoke selects BananaInBowlTask and one episode per scene; full selects all tasks.
 Without either mode flag, the default YAML selects all tasks and ten episodes.
 episodes: null preserves the Python-configured episode quota.
-The base config accepts the entire returned action chunk. The optional
-[droid_h16.py](../configs/robolab/droid_h16.py) executes fifteen actions for
-a matching sixteen-output/fifteen-execution recipe. Choose the config from
-the model's exported action definition and deployment horizon.
+The base config accepts the entire returned action chunk. Set
+`themis.evaluation.execute_horizon` in the matching model configuration for
+the desired replanning interval. An H32 model can execute all 32 returned
+actions with `execute_horizon=32`. Choose both prediction and execution
+lengths from the model's exported action definition and deployment protocol.
 See the [shared evaluation guide](../guides/evaluation.md) for networking,
 monitoring and launcher overrides. Direct
 [distributed_eval.py](../scripts/distributed_eval.py) use requires
 --simulator-restart-limit 0 for RoboLab.
 
-### Camera presets
+### Camera presets and proprioceptive fields
 
 Select an optional native camera preset in the environment configuration.
 In a Python config alongside droid.py, for example:
@@ -108,6 +109,30 @@ presets include WRIST_LEFT_RIGHT. Omitting camera_preset preserves native
 registration defaults. Unknown presets fail setup and close the application.
 The preset does not change action format, execution horizon or success rules.
 
+Map native `proprio_obs` field names to positive integer vector widths in
+`themis.evaluation.environment.extra_state_fields`. Each extra key must
+appear in both that mapping and `themis.transport.state_keys`. Include
+`states` (the default key) to send the joint and gripper vector. The loaders
+reject mismatches and extra keys that reuse `states`, `task_description` or
+camera output names before simulator startup, including during `--dry-run`
+and after applying `--cfg-options`.
+
+Camera mappings use `{output_name: native_camera_name}`. When a camera is
+renamed, its native name can identify a separate state field. Extra state
+vectors keep their native names. The model's input adapter handles renaming.
+
+For GR00T N1.7 DROID, use the [model preset](../configs/robolab/gr00t_n17.py).
+It declares `ee_pos: 3`, `ee_quat: 4`, sends both alongside `states`, executes
+eight actions before replanning and sets forty episodes per task for full
+evaluation. The companion FluxVLA model predicts forty actions.
+Set `ROBOLAB_ROOT` and `FLUXTHEMIS_PYTHON` as shown in
+[installation](#1-prerequisites-and-installation) so the launcher and
+simulator use the RoboLab environment.
+
+```bash
+bash scripts/run_evaluation.sh --config configs/robolab/gr00t_n17.py --smoke
+```
+
 ## 3. Evaluation protocol and limitations
 
 Each worker runs `num_envs` RoboLab scenes in one Isaac application; an
@@ -125,7 +150,10 @@ Native termination within the first two steps resets that scene as a physics
 artifact; it does not produce an episode result or extend the native step budget.
 
 By default, observations contain RGB images under over_shoulder_left_camera and wrist_cam,
-and states: seven joint positions followed by the gripper position.
+and states: seven joint positions followed by the gripper position. When
+`extra_state_fields` is configured, each slot also copies its own finite numeric
+vectors of the declared widths from native `proprio_obs` under separate keys,
+alongside `states`.
 The prompt is the native task instruction. The model returns finite numeric
 [T,8] DROID joint-position actions; the shared client has no fixed chunk length.
 Ordinary request metadata is used; no caller RNG state is transmitted.

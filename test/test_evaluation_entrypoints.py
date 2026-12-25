@@ -26,6 +26,184 @@ from fluxthemis.structures import TaskSpec
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _load_robolab_entrypoint(path, loader, monkeypatch, overrides=None):
+    if loader == 'runner':
+        from fluxthemis.engines.runners.config import \
+            load_distributed_evaluation_config
+        return load_distributed_evaluation_config(str(path), overrides)
+    monkeypatch.syspath_prepend(str(ROOT / 'scripts'))
+    monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
+    launcher = importlib.import_module('evaluation.config')
+    plan = launcher.load_config(
+        path,
+        mode='smoke',
+        overrides=dict(cfg_options=overrides or {}, gpu_ids='0'))
+    return plan['config'].themis.evaluation
+
+
+@pytest.mark.parametrize('loader', ['runner', 'launcher'])
+@pytest.mark.parametrize('overrides,message', [
+    ({
+        'themis.transport.state_keys': ['states', 'ee_pos']
+    }, 'transport.state_keys are unavailable'),
+    ({
+        'themis.evaluation.environment.extra_state_fields.ee_pos': 3
+    }, 'extra_state_fields are missing from'),
+])
+def test_robolab_state_transport_mismatch_fails_before_runtime(
+        tmp_path, monkeypatch, loader, overrides, message):
+    monkeypatch.setenv('ROBOLAB_ROOT', str(tmp_path))
+    with pytest.raises(ValueError, match=message):
+        _load_robolab_entrypoint(ROOT / 'configs/robolab/droid.py', loader,
+                                 monkeypatch, overrides)
+
+
+@pytest.mark.parametrize('loader', ['runner', 'launcher'])
+def test_robolab_state_transport_accepts_effective_cli_overrides(
+        tmp_path, monkeypatch, loader):
+    overrides = {
+        'themis.evaluation.environment.robolab_root': str(tmp_path),
+        'themis.evaluation.environment.camera_keys': {
+            'output_cam': 'native_cam'
+        },
+        'themis.evaluation.environment.extra_state_fields.native_cam': 3,
+        'themis.transport.state_keys': ['states', 'native_cam']
+    }
+    evaluation = _load_robolab_entrypoint(ROOT / 'configs/robolab/droid.py',
+                                          loader, monkeypatch, overrides)
+    assert evaluation['environment']['extra_state_fields'] == dict(
+        native_cam=3)
+
+
+@pytest.mark.parametrize('loader', ['runner', 'launcher'])
+@pytest.mark.parametrize('field,camera_keys', [('states', None),
+                                               ('task_description', None),
+                                               ('wrist_cam', None),
+                                               ('output_cam', {
+                                                   'output_cam': 'native_cam'
+                                               })])
+def test_robolab_extra_state_fields_cannot_reuse_observation_keys(
+        tmp_path, monkeypatch, loader, field, camera_keys):
+    path = ROOT / 'configs/robolab/droid.py'
+    overrides = {
+        'themis.evaluation.environment.camera_keys': camera_keys,
+        'themis.evaluation.environment.extra_state_fields': {
+            field: 3
+        },
+        'themis.evaluation.environment.robolab_root': str(tmp_path),
+        'themis.transport.state_keys': [field]
+    }
+    with pytest.raises(ValueError, match=f'extra_state_fields.*{field}'):
+        _load_robolab_entrypoint(path, loader, monkeypatch, overrides)
+
+
+def test_gr00t_preset_is_consumed_by_distributed_runner(monkeypatch):
+    evaluation = _load_robolab_entrypoint(
+        ROOT / 'configs/robolab/gr00t_n17.py', 'runner', monkeypatch)
+    assert evaluation['environment']['extra_state_fields'] == dict(
+        ee_pos=3, ee_quat=4)
+    assert evaluation['execute_horizon'] == 8
+    assert evaluation['episodes_per_task'] == 40
+    assert evaluation['policy_client']['transport']['state_keys'] == [
+        'states', 'ee_pos', 'ee_quat'
+    ]
+
+
+@pytest.fixture
+def gr00t_smoke_dry_run(tmp_path):
+    runtime_env = dict(
+        os.environ,
+        PYTHONPATH=str(ROOT),
+        ROBOLAB_ROOT=str(tmp_path),
+        ROBOLAB_PYTHON=sys.executable,
+        FLUXTHEMIS_PYTHON=sys.executable)
+    runtime_env.pop('CUDA_VISIBLE_DEVICES', None)
+    command = [
+        'bash',
+        str(ROOT / 'scripts/run_evaluation.sh'), '--config',
+        str(ROOT / 'configs/robolab/gr00t_n17.py'), '--dry-run', '--smoke',
+        '--gpu-ids', '0', '--output',
+        str(tmp_path / 'output'), '--result-pointer',
+        str(tmp_path / 'result-pointer.json')
+    ]
+
+    def run(*args):
+        return subprocess.run([*command, *args],
+                              env=runtime_env,
+                              capture_output=True,
+                              text=True,
+                              timeout=15)
+
+    return run
+
+
+def test_gr00t_smoke_dry_run_rejects_camera_key_override(
+        tmp_path, gr00t_smoke_dry_run):
+    result = gr00t_smoke_dry_run(
+        '--cfg-options',
+        'themis.evaluation.environment.extra_state_fields.wrist_cam=3',
+        'themis.transport.state_keys=[states,ee_pos,ee_quat,wrist_cam]')
+    diagnostics = result.stdout + result.stderr
+    assert result.returncode == 1, diagnostics
+    assert "Invalid extra_state_fields name: 'wrist_cam'" in diagnostics
+    assert not (tmp_path / 'output').exists()
+
+
+def test_gr00t_preset_real_cli_dry_run_freezes_state_transport(
+        tmp_path, gr00t_smoke_dry_run):
+    result = gr00t_smoke_dry_run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    pointer = tmp_path / 'result-pointer.json'
+    output = Path(json.loads(pointer.read_text())['directory'])
+    plan = json.loads((output / 'plan.json').read_text())
+    assert plan['local']['python'] == sys.executable
+    assert plan['local']['task'] == 'BananaInBowlTask'
+    assert plan['local']['episodes'] == 1
+    frozen = Config.fromfile(str(output / 'config_snapshot.py'))
+    assert frozen.themis.evaluation.environment.extra_state_fields == dict(
+        ee_pos=3, ee_quat=4)
+    assert frozen.themis.evaluation.environment.robolab_root == str(tmp_path)
+    assert frozen.themis.evaluation.execute_horizon == 8
+    assert frozen.themis.transport.state_keys == [
+        'states', 'ee_pos', 'ee_quat'
+    ]
+    assert not (output / 'simulator.log').exists()
+
+
+@pytest.mark.parametrize('loader', ['runner', 'launcher'])
+@pytest.mark.parametrize(
+    'preset', ['configs/robolab/droid.py', 'configs/robodojo/vpp2.py'])
+def test_robolab_state_transport_preserves_other_presets(
+        preset, loader, tmp_path, monkeypatch):
+    import mmengine.config.config as config_module
+
+    builtin_module = config_module._is_builtin_module
+    # Python 3.12 reports os as frozen; MMEngine misclassifies that origin.
+    monkeypatch.setattr(
+        config_module, '_is_builtin_module', lambda name: False
+        if name == 'os' else builtin_module(name))
+    monkeypatch.setenv('ROBODOJO_EVAL_SEED', '17')
+    overrides = ({
+        'themis.evaluation.environment.robolab_root': str(tmp_path)
+    } if preset.startswith('configs/robolab') else None)
+    evaluation = _load_robolab_entrypoint(ROOT / preset, loader, monkeypatch,
+                                          overrides)
+    if preset.startswith('configs/robolab'):
+        if loader == 'runner':
+            assert evaluation['policy_client']['transport']['state_keys'] == [
+                'states'
+            ]
+        assert 'extra_state_fields' not in evaluation['environment']
+    else:
+        if loader == 'runner':
+            assert evaluation['policy_client']['transport']['state_keys'] == [
+                'left_ee_pose', 'left_gripper_qpos', 'right_ee_pose',
+                'right_gripper_qpos'
+            ]
+        assert evaluation['environment']['seed'] == 17
+        assert evaluation['execute_horizon'] == 24
+
+
 @pytest.fixture
 def resume(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / 'scripts'))
@@ -145,7 +323,7 @@ def test_smoke_episode_count_uses_environment_capacity(monkeypatch, capacity):
     assert plan['simulator_workers'] == 4
     assert plan['local']['episodes'] == 4 * (capacity or 1)
     evaluation = plan['config'].themis.evaluation
-    assert evaluation.episodes_per_task == plan['local']['episodes']
+    assert evaluation['episodes_per_task'] == plan['local']['episodes']
     assert evaluation.episodes_per_task_overrides[
         'put_bottles_into_dustbin'] == plan['local']['episodes']
 

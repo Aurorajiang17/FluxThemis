@@ -30,6 +30,31 @@ from fluxthemis.structures import (EnvironmentReset, StepResult, TaskSpec,
 from ..base import BaseEnvironment, EnvironmentResetRequest
 from .robolab_metrics import collect_episode_metrics
 
+_DEFAULT_CAMERA_KEYS = {
+    'over_shoulder_left_camera': 'over_shoulder_left_camera',
+    'wrist_cam': 'wrist_cam',
+}
+
+
+def validate_robolab_extra_state_fields(
+        extra_state_fields: Mapping[str, int] | None,
+        camera_keys: Mapping[str, str] | None) -> dict[str, int]:
+    """Validate extra proprioceptive fields against observation output keys."""
+    if extra_state_fields is None:
+        return {}
+    if not isinstance(extra_state_fields, Mapping):
+        raise TypeError('extra_state_fields must map field names to widths')
+    fields = dict(extra_state_fields)
+    if fields:
+        cameras = _DEFAULT_CAMERA_KEYS if camera_keys is None else dict(
+            camera_keys)
+        reserved = {'states', 'task_description', *cameras}
+        for key, width in fields.items():
+            if not isinstance(key, str) or not key or key in reserved:
+                raise ValueError(f'Invalid extra_state_fields name: {key!r}')
+            positive_integer(width, f'extra_state_fields.{key}')
+    return fields
+
 
 class NonFiniteObservationError(ValueError):
     """Nonfinite simulator state, distinct from shape errors."""
@@ -160,7 +185,8 @@ class RoboLabEnvironment(BaseEnvironment):
                  render_device_map: Mapping[str, int] | None = None,
                  kit_cache_root: str | os.PathLike | None = None,
                  camera_preset: str | None = None,
-                 num_envs: int = 1) -> None:
+                 num_envs: int = 1,
+                 extra_state_fields: Mapping[str, int] | None = None) -> None:
         self._num_envs = positive_integer(num_envs, 'num_envs')
         names = [task_name] if isinstance(task_name, str) else list(task_name)
         if not names or any(not isinstance(n, str) or not n.strip()
@@ -226,11 +252,8 @@ class RoboLabEnvironment(BaseEnvironment):
                 'camera_preset must name a native uppercase preset')
         self.camera_preset = camera_preset
         self.output_dir = Path(output_dir).expanduser()
-        self.camera_keys = dict(
-            camera_keys if camera_keys is not None else {
-                'over_shoulder_left_camera': 'over_shoulder_left_camera',
-                'wrist_cam': 'wrist_cam',
-            })
+        self.camera_keys = dict(_DEFAULT_CAMERA_KEYS if camera_keys is
+                                None else camera_keys)
         if (not self.camera_keys or any(not isinstance(key, str) or not key
                                         for pair in self.camera_keys.items()
                                         for key in pair)
@@ -242,6 +265,8 @@ class RoboLabEnvironment(BaseEnvironment):
                        for key in self.state_keys)
                 or self.state_keys[0] == self.state_keys[1]):
             raise ValueError('state_keys must name the arm and gripper fields')
+        self.extra_state_fields = validate_robolab_extra_state_fields(
+            extra_state_fields, self.camera_keys)
         if renderer not in ('realtime', 'pathtracing'):
             raise ValueError('renderer must be realtime or pathtracing')
         if rendering_mode not in (None, 'performance', 'balanced', 'quality'):
@@ -545,8 +570,8 @@ class RoboLabEnvironment(BaseEnvironment):
             if image.dtype != np.uint8:
                 raise ValueError(f'{source} must be [N,H,W,3] RGB uint8')
             flat[output] = image.copy()
-        parts = []
-        for key, width in zip(self.state_keys, (7, 1)):
+
+        def state_vector(key, width):
             values = raw['proprio_obs'][key]
             if tuple(values.shape) != (self.num_envs, width):
                 raise ValueError(f'{key} must be finite numeric [N,{width}]')
@@ -557,8 +582,14 @@ class RoboLabEnvironment(BaseEnvironment):
                 raise NonFiniteObservationError(
                     key, slot, values.shape,
                     np.argwhere(~np.isfinite(part)).tolist())
-            parts.append(part)
-        flat['states'] = np.concatenate(parts).copy()
+            return part
+
+        flat['states'] = np.concatenate([
+            state_vector(key, width)
+            for key, width in zip(self.state_keys, (7, 1))
+        ])
+        for key, width in self.extra_state_fields.items():
+            flat[key] = state_vector(key, width).copy()
         flat['task_description'] = self._instruction
         return flat
 
