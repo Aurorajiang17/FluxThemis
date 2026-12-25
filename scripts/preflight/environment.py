@@ -37,7 +37,16 @@ def check_environment(config_path):
             'robolab_root')
         if not root:
             raise ValueError('RoboLab requires robolab_root or ROBOLAB_ROOT')
-        identity = check_robolab(root, environment['task_name'])
+        from fluxthemis.environments.sim.robolab import load_control_backend
+
+        identity = check_robolab(
+            root,
+            environment['task_name'],
+            control_mode=environment.get('control_mode', 'jointpos'))
+        backend = environment.get('control_backend')
+        if backend is not None:
+            load_control_backend(backend)
+            identity['control_backend'] = backend
         assets = identity.pop('asset_roots')
     else:
         packages = sorted((d.metadata['Name'], d.version)

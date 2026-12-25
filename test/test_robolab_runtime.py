@@ -4,11 +4,49 @@ import importlib
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
 from mmengine import Config
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize('pitch', [0.3, np.pi / 2, -np.pi / 2])
+def test_pear_orientation_round_trip(pitch):
+    from fluxthemis.environments.sim.pear import MotionController
+
+    rotation = MotionController.rpy_to_matrix([0.2, pitch, -0.7])
+    angles = MotionController.matrix_to_rpy(rotation)
+    np.testing.assert_allclose(
+        MotionController.rpy_to_matrix(angles), rotation, atol=1e-12)
+    quaternion = MotionController.matrix_to_quat(rotation)
+    np.testing.assert_allclose(
+        MotionController.quat_to_matrix(quaternion), rotation, atol=1e-12)
+
+
+def test_pear_rejects_boolean_actions_before_motion():
+    from fluxthemis.environments.sim.pear import PearRoboLabController
+
+    controller = object.__new__(PearRoboLabController)
+    with pytest.raises(ValueError, match='seven finite'):
+        controller.step([True, 0., 0., 0., 0., 0., 0.])
+
+
+def test_pear_preset_loads_controller_without_model_or_simulator():
+    from fluxthemis.environments.sim.robolab import load_control_backend
+
+    config = Config.fromfile(ROOT / 'configs/robolab/pear.py').themis
+    env = config.evaluation.environment
+    assert env.num_envs == 1 and env.control_mode == 'abs_ik'
+    assert not env.reuse_task_environment
+    assert config.evaluation.policy_client.accept_policy_stop
+    assert config.transport.unnorm_key == 'robolab_pear'
+    assert load_control_backend(
+        env.control_backend).__name__ == 'PearRoboLabController'
+    for invalid in ('', 'missing', 'broken..name', 42):
+        with pytest.raises(ValueError, match='dotted import path'):
+            load_control_backend(invalid)
 
 
 @pytest.fixture
@@ -266,7 +304,9 @@ def write_file(root, name, text='asset'):
 def checkout(tmp_path, preflight, monkeypatch):
     monkeypatch.setattr(preflight.importlib.metadata, 'version',
                         lambda _: '2.2.0')
-    for name in preflight.REQUIRED_SOURCES:
+    registration = ('robolab/registrations/droid/auto_env_reg'
+                    'istrations_jointpos.py')
+    for name in (*preflight.REQUIRED_SOURCES, registration):
         write_file(tmp_path, name, '# source\n')
     for name in [
             'assets/robots/franka_robotiq_2f_85_flattened.usd',
@@ -297,6 +337,19 @@ def test_discover_real_source_without_importing(preflight, checkout):
     assert list(result['task_sources']) == [
         'MustardInRightBinTask', 'BananaInBowlTask'
     ]
+
+
+def test_abs_ik_preflight_uses_native_registration(preflight, checkout):
+    name = 'robolab/registrations/droid/auto_env_registrations_abs_ik.py'
+    with pytest.raises(FileNotFoundError, match='abs_ik'):
+        preflight.check_environment(checkout, control_mode='abs_ik')
+    write_file(checkout, name)
+    with pytest.raises(FileNotFoundError, match='world_state'):
+        preflight.check_environment(checkout, control_mode='abs_ik')
+    write_file(checkout, 'robolab/core/world/world_state.py')
+    write_file(checkout, 'robolab/core/utils/isaaclab_compat.py')
+    assert preflight.check_environment(
+        checkout, control_mode='abs_ik')['status'] == 'ok'
 
 
 def test_unknown_or_invalid_tasks_rejected(preflight, checkout):

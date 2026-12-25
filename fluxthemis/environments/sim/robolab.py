@@ -1,4 +1,4 @@
-"""RoboLab DROID joint-position adapter with optional simulator imports.
+"""RoboLab DROID adapter with optional simulator imports.
 
 RoboLab and Isaac Sim are loaded only by setup(), in application launch order.
 Model preprocessing and action-chunk execution belong to the policy side and
@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from numbers import Integral
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,6 +57,14 @@ def validate_robolab_extra_state_fields(
     return fields
 
 
+@dataclass(frozen=True)
+class RoboLabControlFailure:
+    """A controller-detected episode failure with no readable final state."""
+
+    reason: str
+    native_control_steps: int
+
+
 class NonFiniteObservationError(ValueError):
     """Nonfinite simulator state, distinct from shape errors."""
 
@@ -83,14 +92,69 @@ def _load_prelaunch_runtime():
         ) from exc
 
 
-def _load_postlaunch_runtime():
+CONTROL_REGISTRATIONS = {
+    'jointpos':
+    ('auto_env_registrations_jointpos', 'auto_register_droid_envs'),
+    'abs_ik':
+    ('auto_env_registrations_abs_ik', 'auto_register_droid_abs_ik_envs'),
+}
+
+
+def _validate_control_backend(path):
+    if not isinstance(path, str) or '.' not in path or not all(
+            part.isidentifier() for part in path.split('.')):
+        raise ValueError('control_backend must be a dotted import path')
+
+
+def validate_robolab_control(control_mode, control_backend, num_envs,
+                             reuse_task_environment):
+    """Validate controller options before importing a simulator backend."""
+    positive_integer(num_envs, 'RoboLab num_envs')
+    if type(reuse_task_environment) is not bool:
+        raise TypeError('reuse_task_environment must be a boolean')
+    if control_mode not in CONTROL_REGISTRATIONS:
+        raise ValueError(f'Unknown RoboLab control mode: {control_mode}')
+    if control_backend is not None:
+        _validate_control_backend(control_backend)
+        if num_envs != 1:
+            raise ValueError('A RoboLab control backend requires num_envs=1')
+    elif control_mode != 'jointpos':
+        raise ValueError('RoboLab abs_ik requires a control backend')
+
+
+def load_control_backend(path):
+    """Resolve a factory without importing simulator dependencies."""
+    _validate_control_backend(path)
+    module_name, factory_name = path.rsplit('.', 1)
+    factory = getattr(importlib.import_module(module_name), factory_name)
+    if not callable(factory):
+        raise TypeError(f'RoboLab control backend {path!r} must be callable')
+    return factory
+
+
+def _load_default_instruction():
+    module_name = 'robolab.core.task.instruction'
+    try:
+        instructions = importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name != module_name:
+            raise
+        legacy = importlib.import_module('robolab.core.task.task')
+        return lambda value: legacy.resolve_instruction(value, 'default')
+
+    return lambda value: instructions.instruction_text(
+        instructions.select_instruction_fields(value, 'default'))
+
+
+def _load_postlaunch_runtime(control_mode='jointpos'):
+    module_name, register_name = CONTROL_REGISTRATIONS[control_mode]
     try:
         constants = importlib.import_module('robolab.constants')
         factory = importlib.import_module('robolab.core.environments.factory')
         runtime = importlib.import_module('robolab.core.environments.runtime')
-        instructions = importlib.import_module('robolab.core.task.instruction')
+        default_instruction = _load_default_instruction()
         registration = importlib.import_module(
-            'robolab.registrations.droid.auto_env_registrations_jointpos')
+            f'robolab.registrations.droid.{module_name}')
         torch = importlib.import_module('torch')
     except ModuleNotFoundError as exc:
         raise ModuleNotFoundError(
@@ -100,10 +164,9 @@ def _load_postlaunch_runtime():
         constants=constants,
         factory=factory,
         create_env=runtime.create_env,
-        register=registration.auto_register_droid_envs,
+        register=getattr(registration, register_name),
         torch=torch,
-        instruction_text=instructions.instruction_text,
-        select_instruction_fields=instructions.select_instruction_fields)
+        default_instruction=default_instruction)
 
 
 def _launch_app(launcher, args, render_device_id, cpu_thread_limit=None):
@@ -160,8 +223,9 @@ def _numpy(value):
 class RoboLabEnvironment(BaseEnvironment):
     """DROID adapter using the native parallel evaluation lifecycle.
 
-    A worker owns one Isaac application. Consecutive episodes of the same task
-    reuse the native environment; changing tasks closes and recreates it.
+    A worker owns one Isaac application. By default consecutive episodes of
+    the same task reuse the native environment. A benchmark can request a new
+    native environment per episode.
     ``simulator_seed`` applies at creation, while ``environment_seed`` and
     ``environment_case_index`` identify scheduled episodes, not reset layouts.
     """
@@ -186,8 +250,19 @@ class RoboLabEnvironment(BaseEnvironment):
                  kit_cache_root: str | os.PathLike | None = None,
                  camera_preset: str | None = None,
                  num_envs: int = 1,
-                 extra_state_fields: Mapping[str, int] | None = None) -> None:
-        self._num_envs = positive_integer(num_envs, 'num_envs')
+                 extra_state_fields: Mapping[str, int] | None = None,
+                 control_mode: str = 'jointpos',
+                 control_backend: str | None = None,
+                 reuse_task_environment: bool = True) -> None:
+        validate_robolab_control(control_mode, control_backend, num_envs,
+                                 reuse_task_environment)
+        self._num_envs = int(num_envs)
+        self.reuse_task_environment = reuse_task_environment
+        self._control_failed = False
+        self.control_mode = control_mode
+        self.control_backend = control_backend
+        self._control_factory = None
+        self._controller = None
         names = [task_name] if isinstance(task_name, str) else list(task_name)
         if not names or any(not isinstance(n, str) or not n.strip()
                             for n in names):
@@ -382,6 +457,9 @@ class RoboLabEnvironment(BaseEnvironment):
                 if root not in sys.path:
                     sys.path.insert(0, root)
                     self._added_path = root
+            if self.control_backend is not None:
+                self._control_factory = load_control_backend(
+                    self.control_backend)
             launcher = _load_prelaunch_runtime()
             parser = argparse.ArgumentParser(add_help=False)
             launcher.add_app_launcher_args(parser)
@@ -392,7 +470,7 @@ class RoboLabEnvironment(BaseEnvironment):
             args.kit_args = kit_args
             self._app = _launch_app(launcher, args, self.render_device_id,
                                     self.cpu_thread_limit).app
-            runtime = _load_postlaunch_runtime()
+            runtime = _load_postlaunch_runtime(self.control_mode)
             selection = (None if self.task_names == ('all', ) else list(
                 self.task_names))
             camera_options = {}
@@ -418,17 +496,16 @@ class RoboLabEnvironment(BaseEnvironment):
                 # Official generated configs assign instruction in
                 # __post_init__, so read it from a config instance.
                 task_config = details['config_class']()
-                fields = runtime.select_instruction_fields(
-                    task_config.instruction, 'default')
                 tasks.append(
                     TaskSpec(
                         task_id=name,
-                        description=runtime.instruction_text(fields),
+                        description=runtime.default_instruction(
+                            task_config.instruction),
                         metadata=dict(
                             benchmark='robolab',
                             task_name=details['task_name'],
                             robot='droid',
-                            action_mode='jointpos')))
+                            action_mode=self.control_mode)))
             if not tasks:
                 raise ValueError('No RoboLab tasks matched task_name')
             self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -482,14 +559,20 @@ class RoboLabEnvironment(BaseEnvironment):
         self._episode_active = False
         self._last_observations = [None] * self.num_envs
         try:
-            if task.task_id != self._active_task_id:
+            fresh = (
+                task.task_id != self._active_task_id or self._control_failed
+                or not self.reuse_task_environment)
+            if fresh:
                 self._activate_task(task.task_id)
-            # Official runner clears between runs; run_episode resets twice.
-            # Neither reset reseeds or treats a case index as a layout index.
+            # RoboLab's runner resets twice. Clear the evaluation buffers when
+            # reusing an environment and in the established jointpos path.
             with self._runtime.torch.inference_mode():
-                self._env.reset_eval_state()
+                if self.reuse_task_environment:
+                    self._env.reset_eval_state()
                 self._env.reset()
                 raw, _ = self._env.reset()
+                if self._control_factory is not None:
+                    self._controller = self._control_factory(self._env, raw)
             recorder = self._env.recorder_manager
             if recorder is not None and hasattr(recorder, 'set_hdf5_file'):
                 recorder.set_hdf5_file(f'run_{self._instance_episode}.hdf5')
@@ -545,15 +628,14 @@ class RoboLabEnvironment(BaseEnvironment):
         if self._env.num_envs != self.num_envs:
             raise ValueError('RoboLab native num_envs differs from num_envs')
         if self._env.action_manager.total_action_dim != 8:
-            raise ValueError('DROID jointpos must expose 8 action values')
+            raise ValueError(
+                'DROID native control must expose 8 action values')
         self._max_steps = _nonnegative_integer(self._env.max_episode_length,
                                                'max_episode_length')
         self._control_dt_s = float(cfg.sim.dt) * cfg.decimation
         if self._max_steps == 0:
             raise ValueError('max_episode_length must be positive')
-        self._instruction = self._runtime.instruction_text(
-            self._runtime.select_instruction_fields(cfg.instruction,
-                                                    'default'))
+        self._instruction = self._runtime.default_instruction(cfg.instruction)
         self._active_task_id = task_id
         self._instance_episode = 0
 
@@ -584,10 +666,22 @@ class RoboLabEnvironment(BaseEnvironment):
                     np.argwhere(~np.isfinite(part)).tolist())
             return part
 
-        flat['states'] = np.concatenate([
-            state_vector(key, width)
-            for key, width in zip(self.state_keys, (7, 1))
-        ])
+        if self._controller is None:
+            flat['states'] = np.concatenate([
+                state_vector(key, width)
+                for key, width in zip(self.state_keys, (7, 1))
+            ])
+        else:
+            state = _numpy(self._controller.observe())
+            if (state.ndim != 1 or not state.size
+                    or state.dtype.kind not in 'fiu'):
+                raise ValueError('RoboLab control backend must return a '
+                                 'numeric state vector')
+            if not np.isfinite(state).all():
+                raise NonFiniteObservationError(
+                    'states', slot, state.shape,
+                    np.argwhere(~np.isfinite(state)).tolist())
+            flat['states'] = state.copy()
         for key, width in self.extra_state_fields.items():
             flat[key] = state_vector(key, width).copy()
         flat['task_description'] = self._instruction
@@ -645,6 +739,12 @@ class RoboLabEnvironment(BaseEnvironment):
         return array.reshape(-1)[slot].item()
 
     def step_batch(self, actions: list[Any | None]) -> list[StepResult | None]:
+        """Apply one action per slot, or one decision for a custom backend.
+
+        The backend returns the final native step tuple and the number of
+        native steps it executed for the decision. A terminal controller
+        failure carries only a reason and the number of completed native steps.
+        """
         self._require_setup()
         if len(actions) != self.num_envs:
             raise ValueError('RoboLab step requires one entry per slot')
@@ -660,19 +760,34 @@ class RoboLabEnvironment(BaseEnvironment):
             raise RuntimeError(
                 'Call reset_batch(): episode has not started or ended')
         frozen = _numpy(self._native_frozen())
-        array = np.zeros((self.num_envs, 8), dtype=np.float32)
         for slot in active:
             if frozen[slot] or self._episode_info[slot] is None:
                 raise RuntimeError(f'RoboLab slot {slot} has already ended')
-            array[slot] = self._action(actions[slot])
-        self._freeze_slots(
-            [slot for slot, action in enumerate(actions) if action is None])
-        native_action = self._runtime.torch.as_tensor(
-            array, dtype=self._runtime.torch.float32, device=self._env.device)
+        native_control_steps = None
+        if self._controller is None:
+            array = np.zeros((self.num_envs, 8), dtype=np.float32)
+            for slot in active:
+                array[slot] = self._action(actions[slot])
+            self._freeze_slots([
+                slot for slot, action in enumerate(actions) if action is None
+            ])
+            native_action = self._runtime.torch.as_tensor(
+                array,
+                dtype=self._runtime.torch.float32,
+                device=self._env.device)
         # Simulator / contract exceptions require reset before more steps.
         self._episode_active = False
         with self._runtime.torch.inference_mode():
-            raw, reward, term, trunc, _ = self._env.step(native_action)
+            if self._controller is None:
+                raw, reward, term, trunc, _ = self._env.step(native_action)
+            else:
+                transition = self._controller.step(actions[0])
+                if isinstance(transition, RoboLabControlFailure):
+                    return [self._failed_control_step(transition)]
+                result, steps = transition
+                native_control_steps = positive_integer(
+                    steps, 'native_control_steps')
+                raw, reward, term, trunc, _ = result
         frozen = _numpy(self._native_frozen())
         newly_frozen = frozen & ~_numpy(
             self._native_frozen('_pre_step_frozen'))
@@ -685,14 +800,41 @@ class RoboLabEnvironment(BaseEnvironment):
             self._steps[slot] += 1
             results[slot] = self._step_result(slot, raw, reward, term, trunc,
                                               bool(newly_frozen[slot]),
-                                              dict(native_results[slot]))
+                                              dict(native_results[slot]),
+                                              native_control_steps)
         self._episode_active = not frozen.all()
         return results
 
+    def _failed_control_step(self, failure):
+        steps = _nonnegative_integer(failure.native_control_steps,
+                                     'native_control_steps')
+        self._control_failed = True
+        self._steps[0] += 1
+        info = dict(
+            self._episode_info[0],
+            wrapper_steps=self._steps[0],
+            env_end_reason=failure.reason,
+            native_control_steps=steps,
+            native_hdf5_complete=False)
+        # The controller rejected the post-step physics. Carry the last
+        # valid observation for the runner and leave native buffers unread.
+        return StepResult(
+            observation=self._last_observations[0],
+            executed_steps=steps,
+            reward=0.0,
+            terminated=True,
+            success=False,
+            info=info)
+
     def _step_result(self, slot, raw, reward, term, trunc, frozen,
-                     native_result):
+                     native_result, native_control_steps):
         observation = self._observation(raw, slot)
         success = native_result.get('success')
+        native_step = int(
+            self._slot_value(self._env.episode_length_buf,
+                             'episode_length_buf', slot))
+        elapsed = (
+            self._steps[slot] if native_control_steps is None else native_step)
         if frozen:
             if (not isinstance(success, (bool, np.bool_))
                     or not isinstance(native_result.get('step'), Integral)):
@@ -700,9 +842,7 @@ class RoboLabEnvironment(BaseEnvironment):
             success = bool(success)
         elif success is not None or native_result.get('step') is not None:
             raise RuntimeError('Unfrozen RoboLab env has an unexpected result')
-        elif self._steps[slot] >= self._max_steps:
-            native_step = self._slot_value(self._env.episode_length_buf,
-                                           'episode_length_buf', slot)
+        elif elapsed >= self._max_steps:
             raw_term = self._slot_value(term, 'terminated', slot)
             raw_trunc = self._slot_value(trunc, 'truncated', slot)
             raise RuntimeError(
@@ -717,13 +857,13 @@ class RoboLabEnvironment(BaseEnvironment):
         info = dict(self._episode_info[slot])
         info.update(
             wrapper_steps=self._steps[slot],
-            native_episode_step=int(
-                self._slot_value(self._env.episode_length_buf,
-                                 'episode_length_buf', slot)),
+            native_episode_step=native_step,
             raw_terminated=bool(self._slot_value(term, 'terminated', slot)),
             raw_truncated=bool(self._slot_value(trunc, 'truncated', slot)),
             native_frozen=frozen,
             native_result=native_result)
+        if native_control_steps is not None:
+            info['native_control_steps'] = native_control_steps
         score = None
         if frozen:
             try:
@@ -743,6 +883,8 @@ class RoboLabEnvironment(BaseEnvironment):
         return StepResult(
             observation=observation,
             reward=reward_value,
+            executed_steps=(1 if native_control_steps is None else
+                            native_control_steps),
             terminated=frozen and success is True,
             truncated=frozen and success is False,
             success=success,
@@ -753,7 +895,7 @@ class RoboLabEnvironment(BaseEnvironment):
                          termination_reason: str) -> dict:
         self._require_setup()
         slot = self._slot_index(slot)
-        if not self._native_frozen()[slot]:
+        if not self._control_failed and not self._native_frozen()[slot]:
             self._end_unrecorded_slots([slot])
         return {}
 
@@ -771,6 +913,8 @@ class RoboLabEnvironment(BaseEnvironment):
 
     def _close_native(self):
         env, self._env = self._env, None
+        self._controller = None
+        self._control_failed = False
         self._active_task_id = None
         self._last_observations = [None] * self.num_envs
         self._episode_active = False
@@ -783,6 +927,7 @@ class RoboLabEnvironment(BaseEnvironment):
         finally:
             app, self._app = self._app, None
             self._runtime = None
+            self._control_factory = None
             self._tasks = ()
             self._task_ids = set()
             try:

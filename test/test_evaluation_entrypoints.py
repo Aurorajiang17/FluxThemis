@@ -109,8 +109,25 @@ def test_gr00t_preset_is_consumed_by_distributed_runner(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize('loader', ['runner', 'launcher'])
+@pytest.mark.parametrize('key,value,message', [
+    ('control_mode', 'unknown', 'control mode'),
+    ('control_backend', None, 'requires a control backend'),
+    ('control_backend', 'bad-path', 'dotted import path'),
+    ('reuse_task_environment', 1, 'must be a boolean'),
+    ('num_envs', 2, 'num_envs=1'),
+])
+def test_pear_overrides_fail_before_simulation(tmp_path, monkeypatch, loader,
+                                               key, value, message):
+    monkeypatch.setenv('ROBOLAB_ROOT', str(tmp_path))
+    with pytest.raises((TypeError, ValueError), match=message):
+        _load_robolab_entrypoint(
+            ROOT / 'configs/robolab/pear.py', loader, monkeypatch,
+            {f'themis.evaluation.environment.{key}': value})
+
+
 @pytest.fixture
-def gr00t_smoke_dry_run(tmp_path):
+def robolab_smoke_dry_run(tmp_path):
     runtime_env = dict(
         os.environ,
         PYTHONPATH=str(ROOT),
@@ -118,16 +135,16 @@ def gr00t_smoke_dry_run(tmp_path):
         ROBOLAB_PYTHON=sys.executable,
         FLUXTHEMIS_PYTHON=sys.executable)
     runtime_env.pop('CUDA_VISIBLE_DEVICES', None)
-    command = [
-        'bash',
-        str(ROOT / 'scripts/run_evaluation.sh'), '--config',
-        str(ROOT / 'configs/robolab/gr00t_n17.py'), '--dry-run', '--smoke',
-        '--gpu-ids', '0', '--output',
-        str(tmp_path / 'output'), '--result-pointer',
-        str(tmp_path / 'result-pointer.json')
-    ]
 
-    def run(*args):
+    def run(*args, preset='gr00t_n17'):
+        command = [
+            'bash',
+            str(ROOT / 'scripts/run_evaluation.sh'), '--config',
+            str(ROOT / f'configs/robolab/{preset}.py'), '--dry-run', '--smoke',
+            '--gpu-ids', '0', '--output',
+            str(tmp_path / 'output'), '--result-pointer',
+            str(tmp_path / 'result-pointer.json')
+        ]
         return subprocess.run([*command, *args],
                               env=runtime_env,
                               capture_output=True,
@@ -137,9 +154,22 @@ def gr00t_smoke_dry_run(tmp_path):
     return run
 
 
+def test_pear_smoke_freezes_single_scene(tmp_path, robolab_smoke_dry_run):
+    result = robolab_smoke_dry_run(preset='pear')
+    assert result.returncode == 0, result.stdout + result.stderr
+    pointer = tmp_path / 'result-pointer.json'
+    output = Path(json.loads(pointer.read_text())['directory'])
+    config = Config.fromfile(str(output / 'config_snapshot.py')).themis
+    assert config.evaluation.environment.num_envs == 1
+    assert config.evaluation.environment.control_mode == 'abs_ik'
+    assert config.evaluation.episodes_per_task == 1
+    assert config.evaluation.execute_horizon == 1
+    assert not (output / 'simulator.log').exists()
+
+
 def test_gr00t_smoke_dry_run_rejects_camera_key_override(
-        tmp_path, gr00t_smoke_dry_run):
-    result = gr00t_smoke_dry_run(
+        tmp_path, robolab_smoke_dry_run):
+    result = robolab_smoke_dry_run(
         '--cfg-options',
         'themis.evaluation.environment.extra_state_fields.wrist_cam=3',
         'themis.transport.state_keys=[states,ee_pos,ee_quat,wrist_cam]')
@@ -150,8 +180,8 @@ def test_gr00t_smoke_dry_run_rejects_camera_key_override(
 
 
 def test_gr00t_preset_real_cli_dry_run_freezes_state_transport(
-        tmp_path, gr00t_smoke_dry_run):
-    result = gr00t_smoke_dry_run()
+        tmp_path, robolab_smoke_dry_run):
+    result = robolab_smoke_dry_run()
     assert result.returncode == 0, result.stdout + result.stderr
     pointer = tmp_path / 'result-pointer.json'
     output = Path(json.loads(pointer.read_text())['directory'])
@@ -171,8 +201,10 @@ def test_gr00t_preset_real_cli_dry_run_freezes_state_transport(
 
 
 @pytest.mark.parametrize('loader', ['runner', 'launcher'])
-@pytest.mark.parametrize(
-    'preset', ['configs/robolab/droid.py', 'configs/robodojo/vpp2.py'])
+@pytest.mark.parametrize('preset', [
+    'configs/robolab/droid.py', 'configs/robolab/pear.py',
+    'configs/robodojo/vpp2.py'
+])
 def test_robolab_state_transport_preserves_other_presets(
         preset, loader, tmp_path, monkeypatch):
     import mmengine.config.config as config_module

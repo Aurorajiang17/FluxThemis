@@ -3,7 +3,7 @@ import pytest
 
 from fluxthemis.model_clients.fluxvla_policy import FluxVLAPolicyClient
 from fluxthemis.reporters.fluxvla_reporter import FluxVLAEvaluationReporter
-from fluxthemis.structures import TaskSpec
+from fluxthemis.structures import PolicyStop, TaskSpec
 from fluxthemis.transports.zmq_protocol import (decode_frame, decode_header,
                                                 encode_frame, encode_header)
 
@@ -54,6 +54,28 @@ class _FakeTransport:
 
     def close(self):
         self.closed = True
+
+
+def test_nonplanner_policy_stop_is_opt_in_and_excludes_actions():
+    transport = dict(image_keys=['image'], state_keys=['state'])
+    header = dict(type='predict_response', request_id='id', ok=True)
+    stop = dict(status='blocked', reason='budget')
+    payload = encode_frame(dict(policy_stop=stop))
+    default = FluxVLAPolicyClient(transport=transport)
+    default.transport = _FakeTransport('predict_response')
+    with pytest.raises(RuntimeError, match='ambiguous policy stop'):
+        default._validate_response(header, payload, 'id')
+    with pytest.raises(TypeError, match='accept_policy_stop'):
+        FluxVLAPolicyClient(transport=transport, accept_policy_stop=1)
+    client = FluxVLAPolicyClient(transport=transport, accept_policy_stop=True)
+    client.transport = _FakeTransport('predict_response')
+    client.setup()
+    assert not client.supports_async_prefetch
+    assert client._validate_response(header, payload,
+                                     'id')[0] == PolicyStop(**stop)
+    with pytest.raises(RuntimeError, match='ambiguous policy stop'):
+        client._validate_response(
+            header, encode_frame(dict(policy_stop=stop, actions=[[0.]])), 'id')
 
 
 def test_policy_client_only_handles_episode_inference():

@@ -8,15 +8,11 @@ memory usage also depends on the model and recording settings.
 Prepare Git, Git LFS, uv, NVIDIA/Vulkan drivers and simulator assets.
 The [installer](../scripts/install_robolab.sh) selects RoboLab's locked
 Python 3.11 / Isaac Sim 5.0 / IsaacLab 2.2 stack.
-Prepare an independent model service using the companion
-[FluxVLA RoboLab guide](https://github.com/Aurorajiang17/FluxVLA/blob/a5dea4674a0fcf1f8a8a74dd4b847b04a15d8089/docs/robolab_remote_evaluation.md)
-at its fixed companion commit. In an existing FluxVLA checkout, fetch and
-select that version before following the guide:
-
-```bash
-git -C /path/to/FluxVLA fetch https://github.com/Aurorajiang17/FluxVLA.git a5dea4674a0fcf1f8a8a74dd4b847b04a15d8089
-git -C /path/to/FluxVLA checkout --detach a5dea4674a0fcf1f8a8a74dd4b847b04a15d8089
-```
+Prepare the model service separately using a matching
+[FluxVLA](https://github.com/FluxVLA/FluxVLA) checkout. For DROID policies,
+follow `docs/robolab_remote_evaluation.md` in that checkout. For PEAR, use
+the [PEAR preset](#pear) instead. Verify that the corresponding guide and
+config are present before starting the service.
 
 Run the following installer from the FluxThemis checkout:
 
@@ -121,6 +117,8 @@ Camera mappings use `{output_name: native_camera_name}`. When a camera is
 renamed, its native name can identify a separate state field. Extra state
 vectors keep their native names. The model's input adapter handles renaming.
 
+### GR00T N1.7
+
 For GR00T N1.7 DROID, use the [model preset](../configs/robolab/gr00t_n17.py).
 It declares `ee_pos: 3`, `ee_quat: 4`, sends both alongside `states`, executes
 eight actions before replanning and sets forty episodes per task for full
@@ -133,17 +131,50 @@ simulator use the RoboLab environment.
 bash scripts/run_evaluation.sh --config configs/robolab/gr00t_n17.py --smoke
 ```
 
+### PEAR
+
+Start the token service following `docs/pear.md` in the companion FluxVLA
+checkout. The [preset](../configs/robolab/pear.py) requires one scene per
+worker and a RoboLab checkout with DROID absolute IK. Set `MODEL_HOST` to
+the server host. Inspect the plan before starting the simulator:
+
+```bash
+bash scripts/run_evaluation.sh --config configs/robolab/pear.py \
+  --server-endpoint "tcp://$MODEL_HOST:15555" --gpu-ids 0 \
+  --output work_dirs/pear-smoke --smoke --dry-run
+```
+
+Remove `--dry-run` for one `BananaInBowlTask` episode. For all 120 tasks,
+replace `--smoke` with `--full` and use a fresh output directory. Increase
+`--episode-timeout-s` if needed: the assignment includes multiple model
+requests, each with a 1,500-second timeout. The preset runs one episode per
+task by default. It creates a fresh environment per
+episode and keeps the two native resets. The two RGB views accompany seven
+state values: position in cm, roll/pitch/yaw in radians and gripper width
+in cm. One seven-value decision commands relative motion and the gripper.
+The [PEAR controller](../fluxthemis/environments/sim/pear/motion_controller.py)
+converts it to native absolute-IK targets. It is adapted from MIT Han Lab
+PEAR `88675f7f` (`pear/envs/robolab/controller.py`, Apache-2.0).
+
+`steps` counts executed native controls; `wrapper_steps` counts decisions.
+`native_control_steps` describes the last decision, not the episode total.
+The outer step budget is checked after each decision (up to 100 controls).
+Only the native simulator can establish success. In PEAR, an exhausted
+response budget, an invalid action or physics divergence ends the episode
+as a failure. These count toward success rate even without a native result.
+An interrupted run is incomplete. The native HDF5 Score is a separate metric.
+
 ## 3. Evaluation protocol and limitations
 
 Each worker runs `num_envs` RoboLab scenes in one Isaac application; an
 assignment contains episodes of one task. The assigned slot affects an
 episode's initial state, as in native RoboLab multi-environment evaluation.
-Within each worker, a task reuses its native environment for the episodes
+By default, a task reuses its native environment for the episodes
 assigned to that worker, then closes it. Fixed assignment uses global task-major
 episode numbers: (episode_number - 1) % N, starting at one. Quotas are global
 per task, not multiplied by N; each task may have one instance per worker.
 Native instance_episode counts local assignments; it can differ from episode_index.
-Every assignment resets native evaluation state and calls two native resets.
+Reused environments clear evaluation state. Each assignment calls two native resets.
 The creation seed is retained; episode seed metadata does not reseed layouts.
 Finished and unused slots are frozen while the remaining slots continue.
 Native termination within the first two steps resets that scene as a physics
@@ -154,7 +185,7 @@ and states: seven joint positions followed by the gripper position. When
 `extra_state_fields` is configured, each slot also copies its own finite numeric
 vectors of the declared widths from native `proprio_obs` under separate keys,
 alongside `states`.
-The prompt is the native task instruction. The model returns finite numeric
+The prompt is the native task instruction. The default model returns finite numeric
 [T,8] DROID joint-position actions; the shared client has no fixed chunk length.
 Ordinary request metadata is used; no caller RNG state is transmitted.
 

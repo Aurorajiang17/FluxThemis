@@ -294,6 +294,7 @@ def runtime(monkeypatch):
         app_closed=0,
         launches=[],
         registrations=[],
+        control_modes=[],
         output_dirs=[],
         events=[])
 
@@ -345,9 +346,8 @@ def runtime(monkeypatch):
         factory=factory,
         register=register,
         constants=SimpleNamespace(set_output_dir=state.output_dirs.append),
-        instruction_text=lambda fields: fields['default'],
-        select_instruction_fields=lambda fields, requested:
-        {requested: fields[requested]},
+        default_instruction=lambda value:
+        (value if isinstance(value, str) else value['default']),
         torch=SimpleNamespace(
             Tensor=np.ndarray,
             bool=np.dtype('bool'),
@@ -356,7 +356,8 @@ def runtime(monkeypatch):
                 values, dtype=dtype),
             inference_mode=contextlib.nullcontext))
 
-    def postlaunch():
+    def postlaunch(control_mode):
+        state.control_modes.append(control_mode)
         state.events.append('postlaunch')
         return state.runtime
 
@@ -397,6 +398,7 @@ def _reset(env, index=0, task=0):
 
 def test_reuse_switch_seed_and_reset_order(environment, runtime):
     env = environment
+    assert runtime.control_modes == ['jointpos']
     obs, first = _reset(env)
     native = runtime.created[0][2]
     assert obs['over_shoulder_left_camera'][0, 0, 0] == 2
@@ -696,9 +698,189 @@ def test_prelaunch_import_order_and_missing_dependency(monkeypatch):
         module._load_prelaunch_runtime()
 
 
+@pytest.mark.parametrize('reuse_task_environment', [True, False])
+def test_custom_control_backend_preserves_native_episode(
+        runtime, monkeypatch, tmp_path, reuse_task_environment):
+    backend = ModuleType('test_robolab_backend')
+    controllers = []
+
+    class Controller:
+
+        def __init__(self, env, raw):
+            reset_events = [('reset', {}), ('reset', {})]
+            if reuse_task_environment:
+                reset_events.insert(0, 'clear')
+            assert env.events[:len(reset_events)] == reset_events
+            assert raw is env.raw
+            self.env = env
+            controllers.append(self)
+
+        def observe(self):
+            return np.arange(7) + self.env.resets
+
+        def step(self, action):
+            np.testing.assert_array_equal(action, [0, 0, 2, 0, 0, 0, -1])
+            for count in range(1, 4):
+                last = self.env.step(np.ones((1, 8)))
+                if self.env.all_terminated:
+                    break
+            return last, count
+
+    backend.Controller = Controller
+    monkeypatch.setitem(sys.modules, backend.__name__, backend)
+    options = dict(
+        control_mode='abs_ik',
+        control_backend=f'{backend.__name__}.Controller',
+        extra_state_fields={'gripper_pos': 1},
+        reuse_task_environment=reuse_task_environment)
+    with pytest.raises(ValueError, match='num_envs=1'):
+        RoboLabEnvironment('TaskA', num_envs=2, **options)
+    env = RoboLabEnvironment('TaskA', output_dir=tmp_path, **options)
+    try:
+        env.setup()
+        assert runtime.control_modes == ['abs_ik']
+        assert env.tasks()[0].metadata['action_mode'] == 'abs_ik'
+        obs, _ = _reset(env)
+        np.testing.assert_array_equal(obs['states'], np.arange(7) + 2)
+        np.testing.assert_array_equal(obs['gripper_pos'], [0.25])
+        native = runtime.created[0][2]
+        first = env.step_batch([[0, 0, 2, 0, 0, 0, -1]])[0]
+        assert first.success is None
+        assert first.info['wrapper_steps'] == 1
+        assert first.info['native_control_steps'] == 3
+        assert first.executed_steps == 3
+        native.next_success = True
+        # The native result controls success and the metrics export.
+        second = env.step_batch([[0, 0, 2, 0, 0, 0, -1]])[0]
+        assert second.terminated and second.success
+        assert second.info['native_result']['step'] == 4
+        assert second.executed_steps == 1
+        assert runtime.metrics_calls[-1][3] == 4
+        _reset(env, 1)
+        assert len(controllers) == 2
+        assert len(runtime.created) == (1 if reuse_task_environment else 2)
+        assert (controllers[0].env
+                is controllers[1].env) == reuse_task_environment
+        assert native.closed == (0 if reuse_task_environment else 1)
+        controllers[-1].observe = lambda: np.array([np.nan])
+        with pytest.raises(module.NonFiniteObservationError) as caught:
+            env.step_batch([[0, 0, 2, 0, 0, 0, -1]])
+        assert caught.value.details['invalid_indices'] == [[0]]
+        _reset(env, 2)
+        controllers[-1].env.next_success = None
+        env.step_batch([[0, 0, 2, 0, 0, 0, -1]])
+        with pytest.raises(RuntimeError, match='native outer-loop limit'):
+            env.step_batch([[0, 0, 2, 0, 0, 0, -1]])
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize('diverged', [True, False])
+def test_custom_control_divergence_counts_as_an_episode(
+        runtime, monkeypatch, tmp_path, diverged):
+    from fluxthemis.engines.runners.assignment import (EpisodeAssignment,
+                                                       ExecutionPolicy)
+    from fluxthemis.engines.runners.episode import (build_episode_jobs,
+                                                    execute_assignment)
+    from fluxthemis.evaluators.success_rate import SuccessRateEvaluator
+    from fluxthemis.structures import ActionChunk
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail('Read simulator state after a control failure')
+
+    class Controller:
+
+        def __init__(self, native, observation):
+            self.native = native
+
+        def observe(self):
+            return np.zeros(7)
+
+        def step(self, action):
+            if not diverged:
+                raise RuntimeError('simulator process failed')
+            for _ in range(3):
+                self.native.step(np.ones((1, 8)))
+            self.native.get_env_results = unexpected_read
+            self.observe = unexpected_read
+            return module.RoboLabControlFailure('physics_diverged', 3)
+
+    evaluator = SuccessRateEvaluator()
+    client = SimpleNamespace(
+        reset=lambda *args: None,
+        set_episode_id=lambda *args: None,
+        observe=lambda *args: None,
+        predict_action=lambda *args: ActionChunk(np.zeros((1, 7))))
+    monkeypatch.setattr(module, 'load_control_backend',
+                        lambda path: Controller)
+    env = RoboLabEnvironment(
+        'TaskA',
+        output_dir=tmp_path,
+        control_mode='abs_ik',
+        control_backend='test_backend.Controller')
+    try:
+        env.setup()
+        jobs = build_episode_jobs(env.tasks(), 1, 0, 'test')
+
+        def run_episode():
+            return execute_assignment(
+                env, [client],
+                EpisodeAssignment(jobs),
+                5,
+                1,
+                True,
+                on_episode_finished=lambda job, result: evaluator.
+                on_episode_end(result),
+                execution_policy=ExecutionPolicy.from_environment(env))[0]
+
+        if not diverged:
+            with pytest.raises(RuntimeError, match='simulator process failed'):
+                run_episode()
+            assert evaluator.summarize()['overall']['episodes'] == 0
+            return
+        result = run_episode()
+        assert result.steps == 3 and not result.success
+        assert result.info['env_end_reason'] == 'physics_diverged'
+        assert result.info['native_control_steps'] == 3
+        assert result.info['wrapper_steps'] == result.model_calls == 1
+        assert result.score is None
+        assert not Path(result.info['native_hdf5_path']).exists()
+        assert runtime.metrics_calls == []
+        assert evaluator.summarize()['overall']['episodes'] == 1
+        assert evaluator.summarize()['overall']['successes'] == 0
+        _reset(env, 1)
+        assert runtime.created[0][2].closed == 1
+        assert len(runtime.created) == 2
+    finally:
+        env.close()
+
+
+def test_pinned_robolab_resolves_instruction_with_legacy_native_api(
+        monkeypatch):
+
+    def resolve(instruction, variant):
+        return instruction if isinstance(instruction,
+                                         str) else instruction[variant]
+
+    def load(name):
+        if name == 'robolab.core.task.instruction':
+            raise ModuleNotFoundError(name=name)
+        if name == 'robolab.core.task.task':
+            return SimpleNamespace(resolve_instruction=resolve)
+        return SimpleNamespace(
+            create_env=object(), auto_register_droid_abs_ik_envs=object())
+
+    monkeypatch.setattr(module.importlib, 'import_module', load)
+    native = module._load_postlaunch_runtime('abs_ik')
+    # Match PEAR's use of the resolved native string, including whitespace.
+    assert native.default_instruction({'default':
+                                       ' Pick A.\n'}) == ' Pick A.\n'
+    assert native.default_instruction(' Pick A.\n') == ' Pick A.\n'
+
+
 def test_postlaunch_failure_releases_app(runtime, monkeypatch, tmp_path):
 
-    def fail():
+    def fail(control_mode):
         raise ModuleNotFoundError('RoboLab is missing')
 
     monkeypatch.setattr(module, '_load_postlaunch_runtime', fail)

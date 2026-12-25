@@ -14,8 +14,8 @@ from mmengine.utils import import_modules_from_strings
 
 from fluxthemis.engines.utils import (build_evaluation_reporter_from_cfg,
                                       build_evaluator_from_cfg)
-from fluxthemis.environments.sim.robolab import \
-    validate_robolab_extra_state_fields
+from fluxthemis.environments.sim.robolab import (
+    validate_robolab_control, validate_robolab_extra_state_fields)
 
 from ...transports.fluxvla_zmq import connection_transport
 from .evaluation import EvaluationRun, EvaluationSettings
@@ -32,6 +32,10 @@ def validate_robolab_state_transport(environment: Mapping[str, Any],
     if (not isinstance(environment, Mapping)
             or environment.get('type') != 'RoboLabEnvironment'):
         return
+    validate_robolab_control(
+        environment.get('control_mode', 'jointpos'),
+        environment.get('control_backend'), environment.get('num_envs', 1),
+        environment.get('reuse_task_environment', True))
     if not isinstance(transport, Mapping):
         raise TypeError('themis.transport must be a mapping')
     state_keys = transport.get('state_keys')

@@ -19,7 +19,6 @@ REQUIRED_SOURCES = (
     'robolab/core/scenes/utils.py',
     'robolab/robots/droid.py',
     'robolab/variations/backgrounds.py',
-    'robolab/registrations/droid/auto_env_registrations_jointpos.py',
 )
 
 
@@ -124,10 +123,19 @@ def _scene_assets(root, tasks):
     return sorted(map(str, scenes)), sorted(unchecked)
 
 
-def check_environment(root, task_name='all'):
+def check_environment(root, task_name='all', *, control_mode='jointpos'):
+    from fluxthemis.environments.sim.robolab import CONTROL_REGISTRATIONS
+
+    if control_mode not in CONTROL_REGISTRATIONS:
+        raise ValueError(f'Unknown RoboLab control mode: {control_mode}')
+    module_name, _ = CONTROL_REGISTRATIONS[control_mode]
+    registration = f'robolab/registrations/droid/{module_name}.py'
     root = Path(root).expanduser().resolve(strict=True)
-    for name in REQUIRED_SOURCES:
+    for name in (*REQUIRED_SOURCES, registration):
         _require_file(root / name)
+    if control_mode == 'abs_ik':
+        _require_file(root / 'robolab/core/world/world_state.py')
+        _require_file(root / 'robolab/core/utils/isaaclab_compat.py')
     tasks = _task_sources(root, task_name)
     packages = {
         name: importlib.metadata.version(name)
