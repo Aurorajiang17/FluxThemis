@@ -109,27 +109,25 @@ presets include WRIST_LEFT_RIGHT. Omitting camera_preset preserves native
 registration defaults. Unknown presets fail setup and close the application.
 The preset does not change action format, execution horizon or success rules.
 
-To expose additional native `proprio_obs` vectors, set
-`themis.evaluation.environment.extra_state_fields` to a mapping from native
-field names to positive integer vector widths, and list the state keys sent to
-the policy in `themis.transport.state_keys` (`['states']` by default; include
-`'states'` to keep sending the joint and gripper vector alongside the extra
-fields). Field names cannot reuse `states`, `task_description` or camera
-output keys. Camera mappings use `{output_name: native_camera_name}`;
-a renamed native camera name may also identify a separate proprioceptive
-field. Extra state vectors keep their native names; model-specific renaming
-belongs in the companion policy's input adapter.
+Map native `proprio_obs` field names to positive integer vector widths in
+`themis.evaluation.environment.extra_state_fields`. Each extra key must
+appear in both that mapping and `themis.transport.state_keys`. Include
+`states` (the default key) to send the joint and gripper vector. The loaders
+reject mismatches and extra keys that reuse `states`, `task_description` or
+camera output names before simulator startup, including during `--dry-run`
+and after applying `--cfg-options`.
 
-The configuration loaders check this pairing before simulator startup,
-including `--dry-run` and effective `--cfg-options`: requested extra state
-keys must be declared in `extra_state_fields`, and declared extra fields
-must be included in `transport.state_keys`. A mismatch fails with the
-missing fields instead of deferring to the first model request.
+Camera mappings use `{output_name: native_camera_name}`. When a camera is
+renamed, its native name can identify a separate state field. Extra state
+vectors keep their native names. The model's input adapter handles renaming.
 
 For GR00T N1.7 DROID, use the [model preset](../configs/robolab/gr00t_n17.py).
 It declares `ee_pos: 3`, `ee_quat: 4`, sends both alongside `states`, executes
 eight actions before replanning and sets forty episodes per task for full
-evaluation. The companion FluxVLA model predicts forty actions:
+evaluation. The companion FluxVLA model predicts forty actions.
+Set `ROBOLAB_ROOT` and `FLUXTHEMIS_PYTHON` as shown in
+[installation](#1-prerequisites-and-installation) so the launcher and
+simulator use the RoboLab environment.
 
 ```bash
 bash scripts/run_evaluation.sh --config configs/robolab/gr00t_n17.py --smoke

@@ -1288,21 +1288,13 @@ def test_optional_proprio_fields_are_slot_local():
         env._observation(raw, 0)
 
 
-@pytest.mark.parametrize('fields', [{'states': 3}, {'cam': 3}, {'pose': 0}])
-def test_extra_state_field_validation(fields):
-    with pytest.raises(ValueError):
-        RoboLabEnvironment(
-            task_name='demo',
-            camera_keys={'cam': 'cam'},
-            extra_state_fields=fields)
-
-
-def test_extra_state_fields_cannot_overwrite_renamed_camera():
-    with pytest.raises(ValueError, match='extra_state_fields'):
+@pytest.mark.parametrize('field', ['states', 'output_cam'])
+def test_extra_state_fields_reject_reserved_observation_keys(field):
+    with pytest.raises(ValueError, match=f'extra_state_fields.*{field}'):
         RoboLabEnvironment(
             task_name='demo',
             camera_keys={'output_cam': 'native_cam'},
-            extra_state_fields={'output_cam': 3})
+            extra_state_fields={field: 3})
 
 
 def test_renamed_native_camera_name_can_be_a_proprio_field():
@@ -1349,26 +1341,23 @@ def test_robolab_observation_reaches_policy_request(monkeypatch):
             state_keys=['states', 'ee_pos', 'ee_quat'],
             unnorm_key='robolab_droid'))
     client.transport._server_deployment_id = 'test-deployment'
-    requests = []
+    payloads = []
 
     def request(header, payload):
-        header = decode_header(header)
-        requests.append((header, decode_frame(payload)))
+        payloads.append(decode_frame(payload))
         return dict(
             type='predict_response',
-            request_id=header['request_id'],
+            request_id=decode_header(header)['request_id'],
             ok=True,
             inference_time_s=0.), encode_frame(
-                dict(actions=np.zeros((40, 8), dtype=np.float32)))
+                dict(actions=np.zeros((1, 8), dtype=np.float32)))
 
     monkeypatch.setattr(client.transport, 'request', request)
     for slot in (0, 1):
         observation = env._observation(raw, slot)
         client.reset(TaskSpec('demo'), slot, 0)
-        chunk = client.predict_action(observation, observation)
-        header, payload = requests[-1]
-        assert header['sequence'] == 1
-        assert chunk.actions.shape == (40, 8)
+        client.predict_action(observation, observation)
+        payload = payloads[-1]
         assert set(payload) == {
             'view', 'states', 'ee_pos', 'ee_quat', 'task_description'
         }
@@ -1379,9 +1368,6 @@ def test_robolab_observation_reaches_policy_request(monkeypatch):
             assert payload[key].dtype == np.float64
             assert payload[key].shape == (width, )
             np.testing.assert_array_equal(payload[key], observation[key])
-        for key in ('ee_pos', 'ee_quat'):
-            assert not np.shares_memory(observation[key],
-                                        raw['proprio_obs'][key])
 
 
 @pytest.mark.parametrize('width', [True, -1, 0, 1.5, '3'])

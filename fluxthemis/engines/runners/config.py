@@ -14,6 +14,8 @@ from mmengine.utils import import_modules_from_strings
 
 from fluxthemis.engines.utils import (build_evaluation_reporter_from_cfg,
                                       build_evaluator_from_cfg)
+from fluxthemis.environments.sim.robolab import \
+    validate_robolab_extra_state_fields
 
 from ...transports.fluxvla_zmq import connection_transport
 from .evaluation import EvaluationRun, EvaluationSettings
@@ -38,16 +40,8 @@ def validate_robolab_state_transport(environment: Mapping[str, Any],
             or len(set(state_keys)) != len(state_keys)):
         raise ValueError('themis.transport.state_keys must contain unique '
                          'nonempty strings')
-    extra = environment.get('extra_state_fields')
-    extra = {} if extra is None else extra
-    if not isinstance(extra, Mapping):
-        raise TypeError('themis.evaluation.environment.extra_state_fields '
-                        'must map field names to widths')
-    for key, width in extra.items():
-        if not isinstance(key, str) or not key:
-            raise ValueError(
-                'extra_state_fields requires nonempty field names')
-        _positive_int(width, f'extra_state_fields.{key}')
+    extra = validate_robolab_extra_state_fields(
+        environment.get('extra_state_fields'), environment.get('camera_keys'))
     missing = sorted(set(state_keys) - {'states'} - extra.keys())
     if missing:
         raise ValueError(

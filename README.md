@@ -97,18 +97,8 @@ bash scripts/install_robotwin.sh
 See [RoboTwin evaluation](docs/robotwin.md) for model and simulator startup,
 task selection and compatibility notes.
 
-For RoboLab:
-
-```bash
-cd /root/projects/FluxThemis
-export ROBOLAB_ROOT=/root/projects/RoboLab
-bash scripts/install_robolab.sh --robolab-root "$ROBOLAB_ROOT"
-```
-
-`install_robolab.sh` uses `uv` to create RoboLab's locked Python 3.11 /
-Isaac Sim 5.0 environment at `$ROBOLAB_ROOT/.venv` (no Conda environment
-needed). See [RoboLab remote evaluation](docs/robolab.md) for headless license
-setup, companion model service and multi-scene configuration.
+See [RoboLab remote evaluation](docs/robolab.md) for installation, headless
+license setup, model service and multi-scene configuration.
 
 See [HandsOn evaluation](docs/handson.md) for Isaac Sim 5.1 setup and
 OpenWAM-E2 benchmark commands.
